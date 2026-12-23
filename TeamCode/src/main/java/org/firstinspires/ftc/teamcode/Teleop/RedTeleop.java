@@ -14,6 +14,7 @@ import com.qualcomm.robotcore.hardware.NormalizedColorSensor;
 import com.qualcomm.robotcore.hardware.NormalizedRGBA;
 import com.qualcomm.robotcore.hardware.PwmControl;
 import com.qualcomm.robotcore.hardware.Servo;
+import com.qualcomm.robotcore.util.ElapsedTime;
 import com.qualcomm.robotcore.util.Range;
 
 import org.firstinspires.ftc.robotcore.external.Telemetry;
@@ -31,10 +32,9 @@ public class RedTeleop extends OpMode {
     private static final double AXON_PWM_UPPER_US = 2500.0;
     private static final double AXON_RANGE_DEGREES = 360.0;
 
-    // Shooter flywheel feedforward + PID settings
-    private static final double SHOOTER_KF = 0.00042;
-    private static final double SHOOTER_MAX_POWER = 0.9;
-    private static final double SHOOTER_TARGET_VELOCITY = 1800.0; // ticks/sec; tune for desired shot distance
+    // Shooter flywheel settings (matches FlywheelTest)
+    private static final double SHOOTER_POWER = 0.5;
+    private static final double SHOOTER_SPINUP_SEC = 0.8; // Wait for flywheel to reach speed before kicking
     private static final double TRIGGER_DEADZONE = 0.05;
 
     private MecanumDrive drive;
@@ -49,7 +49,8 @@ public class RedTeleop extends OpMode {
     public Servo compressionHood2 = null;
     public Servo turret = null;
     public DcMotor kicker = null;
-    private PIDController pidController;
+    private final ElapsedTime shooterSpinupTimer = new ElapsedTime();
+    private boolean wasShooterActive = false;
 
     public enum DetectedColor {
         RED,
@@ -81,8 +82,8 @@ public class RedTeleop extends OpMode {
         intakeMotor.setDirection(DcMotor.Direction.FORWARD);
         transferMotor.setDirection(DcMotor.Direction.FORWARD);
 
-        // REVERSE makes positive power/velocity spin clockwise; switch to FORWARD if your flywheel spins CCW
-        shooterMotor.setDirection(DcMotorSimple.Direction.REVERSE);
+        // Match FlywheelTest shooter motor configuration
+        shooterMotor.setDirection(DcMotorSimple.Direction.FORWARD);
         shooterMotor.setMode(DcMotor.RunMode.RUN_WITHOUT_ENCODER);
         shooterMotor.setZeroPowerBehavior(DcMotor.ZeroPowerBehavior.FLOAT);
         shooterMotor.setCurrentAlert(8.0, CurrentUnit.AMPS);
@@ -102,13 +103,12 @@ public class RedTeleop extends OpMode {
         compressionHood1.setPosition(0.0);
         compressionHood2.setPosition(0.0);
         turret.setPosition(0.5);
-
-        pidController = new PIDController(0.001, 0.0006, 0);
     }
 
     @Override
     public void start() {
-        pidController.reset();
+        shooterSpinupTimer.reset();
+        wasShooterActive = false;
     }
 
     @Override
@@ -133,17 +133,17 @@ public class RedTeleop extends OpMode {
             tA = result.getTa();
         }
 
-        // Shooter flywheel control (feedforward + PID when holding gamepad2.a, coasts when released)
-        double currentVelocity = shooterMotor.getVelocity();
-        double shooterPower = 0.0;
-        if (gamepad2.a) {
-            double feedforward = SHOOTER_TARGET_VELOCITY * SHOOTER_KF;
-            double pidCorrection = pidController.calculate(currentVelocity, SHOOTER_TARGET_VELOCITY);
-            shooterPower = Range.clip(feedforward + pidCorrection, 0.0, SHOOTER_MAX_POWER);
-        } else {
-            pidController.reset();
+        // Shooter flywheel control (matches FlywheelTest: 0.5 power when holding gamepad2.a, coasts when released)
+        boolean shooterActive = gamepad2.a;
+        if (shooterActive && !wasShooterActive) {
+            shooterSpinupTimer.reset();
         }
+        wasShooterActive = shooterActive;
+
+        double shooterPower = shooterActive ? SHOOTER_POWER : 0.0;
         shooterMotor.setPower(shooterPower);
+        boolean flywheelReady = shooterActive && shooterSpinupTimer.seconds() >= SHOOTER_SPINUP_SEC;
+        double currentVelocity = shooterMotor.getVelocity();
 
         // Intake, transfer, and kicker controls (flush on gamepad2.y takes priority so motors never overwrite each other)
         if (gamepad2.y) {
@@ -152,26 +152,20 @@ public class RedTeleop extends OpMode {
             transferMotor.setPower(1.0);
             kicker.setPower(1.0);
         } else {
-            // Intake control
+            // Intake and transfer run together to pull balls into the kicker staging area
             if (gamepad2.right_trigger > TRIGGER_DEADZONE) {
                 intakeMotor.setPower(-1.0);
+                transferMotor.setPower(-1.0);
             } else if (gamepad2.left_trigger > TRIGGER_DEADZONE) {
-                intakeMotor.setPower(1.0); // reverse intake
+                intakeMotor.setPower(1.0); // reverse intake & transfer
+                transferMotor.setPower(1.0);
             } else {
                 intakeMotor.setPower(0.0);
-            }
-
-            // Transfer control
-            if (gamepad2.right_bumper) {
-                transferMotor.setPower(-1.0);
-            } else if (gamepad2.left_bumper) {
-                transferMotor.setPower(1.0); // reverse transfer
-            } else {
                 transferMotor.setPower(0.0);
             }
 
-            // Kicker control
-            if (gamepad2.x) {
+            // Kicker runs with the shooter on gamepad2.a after the flywheel spins up to speed
+            if (flywheelReady) {
                 kicker.setPower(-1.0);
             } else {
                 kicker.setPower(0.0);
@@ -210,6 +204,7 @@ public class RedTeleop extends OpMode {
         telemetry.addData("DetectedColor", color);
         telemetry.addData("Shooter Power", "%.2f", shooterPower);
         telemetry.addData("Shooter Velocity", "%.1f", currentVelocity);
+        telemetry.addData("Flywheel Ready", flywheelReady);
         telemetry.addData("Limelight Valid", hasTarget);
         telemetry.addData("Target x", tX);
         telemetry.addData("Target y", tY);
@@ -218,6 +213,18 @@ public class RedTeleop extends OpMode {
 
     @Override
     public void stop() {
+        if (shooterMotor != null) {
+            shooterMotor.setPower(0.0);
+        }
+        if (intakeMotor != null) {
+            intakeMotor.setPower(0.0);
+        }
+        if (transferMotor != null) {
+            transferMotor.setPower(0.0);
+        }
+        if (kicker != null) {
+            kicker.setPower(0.0);
+        }
         if (limelight != null) {
             limelight.stop();
         }

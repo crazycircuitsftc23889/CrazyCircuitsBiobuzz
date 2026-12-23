@@ -20,7 +20,6 @@ import com.qualcomm.robotcore.util.Range;
 import org.firstinspires.ftc.robotcore.external.navigation.AngleUnit;
 import org.firstinspires.ftc.robotcore.external.navigation.CurrentUnit;
 import org.firstinspires.ftc.teamcode.MecanumDrive;
-import org.firstinspires.ftc.teamcode.Teleop.PIDController;
 
 @Autonomous(name = "BlueAuto")
 public class BlueAuto extends LinearOpMode {
@@ -84,13 +83,9 @@ public class BlueAuto extends LinearOpMode {
     // Hold turret angle while passing directly under Hive center (< 8") to prevent singularity thrashing
     private static final double MIN_TURRET_TRACK_DIST_IN = 8.0;
 
-    // Shooter flywheel feedforward + PID (matches BlueTeleop)
-    private static final double SHOOTER_KF = 0.00042;
-    private static final double SHOOTER_MAX_POWER = 0.9;
-    private static final double SHOOTER_TARGET_VELOCITY = 1800.0; // ticks/sec; tune for ~60" shot distance
-    private static final double SHOOTER_READY_MIN_VELOCITY = 1550.0; // Minimum flywheel speed before kicker feeds
-    // Safety fallback if encoder isn't reporting ticks/sec during bench testing
-    private static final double SHOOTER_ENCODER_FALLBACK_SEC = 1.2;
+    // Shooter flywheel settings (matches FlywheelTest & BlueTeleop)
+    private static final double SHOOTER_POWER = 0.5;
+    private static final double SHOOTER_SPINUP_SEC = 0.8; // Wait for flywheel to reach speed before kicking
 
     // Mechanism positions & motor polarities (matches BlueTeleop)
     private static final double FLOWER_INTAKE_UP = 0.0;
@@ -108,12 +103,11 @@ public class BlueAuto extends LinearOpMode {
     private Servo intakeServo1;
     private Servo intakeServo2;
     private Servo turret;
-    private PIDController shooterPid;
 
     // Live mechanism state flags updated by Road Runner actions and applied every control loop
     private volatile boolean shooterActive = false;
-    private volatile boolean intakeActive = false;
-    private volatile boolean feedAndKickActive = false;
+    private volatile boolean intakeAndTransferActive = false;
+    private volatile boolean kickerActive = false;
     private volatile boolean flowerIntakeLowered = false;
     private volatile boolean stationaryWait = false;
     private volatile String currentStep = "INIT";
@@ -154,7 +148,6 @@ public class BlueAuto extends LinearOpMode {
             return;
         }
 
-        shooterPid.reset();
         loopTimer.reset();
         shooterActiveTimer.reset();
 
@@ -177,10 +170,10 @@ public class BlueAuto extends LinearOpMode {
             Pose2d currentPose = drive.localizer.getPose();
             updateTurretTracking(currentPose, dtSeconds);
 
-            // Run shooter flywheel feedforward + PID and check readiness before kicking
+            // Run shooter flywheel (matches FlywheelTest) and check spin-up readiness before kicking
+            double shooterPower = updateShooterFlywheel();
             double currentVelocity = shooterMotor.getVelocity();
-            double shooterPower = updateShooterFlywheel(currentVelocity);
-            boolean flywheelReady = isFlywheelReady(currentVelocity);
+            boolean flywheelReady = isFlywheelReady();
 
             // Apply intake, transfer, kicker (gated by turret aim + flywheel speed), and flower intake servos
             applyMechanismOutputs(flywheelReady);
@@ -207,9 +200,9 @@ public class BlueAuto extends LinearOpMode {
                     currentTurretPos, turretAligned ? "YES" : "SLEWING");
             telemetry.addData("Shooter Power / Vel", "%.2f / %.0f (%s)",
                     shooterPower, currentVelocity, flywheelReady ? "READY" : "SPINUP");
-            telemetry.addData("Intake / Feed / Servos", "%s / %s / %.1f",
-                    intakeActive ? "ON" : "OFF",
-                    feedAndKickActive ? "ON" : "OFF",
+            telemetry.addData("Intake+Transfer / Kicker / Servos", "%s / %s / %.1f",
+                    intakeAndTransferActive ? "ON" : "OFF",
+                    kickerActive ? "ON" : "OFF",
                     flowerIntakeLowered ? FLOWER_INTAKE_DOWN : FLOWER_INTAKE_UP);
             telemetry.update();
         }
@@ -227,16 +220,16 @@ public class BlueAuto extends LinearOpMode {
                 .stopAndAdd(() -> {
                     currentStep = "1. Spinning up shooter in front of Hive";
                     shooterActive = true;
-                    intakeActive = false;
-                    feedAndKickActive = false;
+                    intakeAndTransferActive = false;
+                    kickerActive = false;
                     flowerIntakeLowered = false;
                     stationaryWait = true;
                 })
                 .waitSeconds(PRELOAD_SPINUP_SEC)
                 .stopAndAdd(() -> {
                     currentStep = "1. Shooting 4 pre-loaded pollen";
-                    intakeActive = true;
-                    feedAndKickActive = true;
+                    intakeAndTransferActive = true;
+                    kickerActive = true;
                 })
                 .waitSeconds(PRELOAD_SHOOT_SEC)
 
@@ -247,8 +240,8 @@ public class BlueAuto extends LinearOpMode {
                 .stopAndAdd(() -> {
                     currentStep = "2. Strafing right & driving UNDER Hive";
                     stationaryWait = false;
-                    intakeActive = false;
-                    feedAndKickActive = false;
+                    intakeAndTransferActive = false;
+                    kickerActive = false;
                     shooterActive = true; // Keep flywheel spun up while crossing under Hive
                 })
                 .strafeToConstantHeading(STRAFE_RIGHT_POS)
@@ -260,8 +253,8 @@ public class BlueAuto extends LinearOpMode {
                     currentStep = "2. Lowering flower intake & aligning turret";
                     stationaryWait = true;
                     flowerIntakeLowered = true;
-                    intakeActive = true;
-                    feedAndKickActive = true;
+                    intakeAndTransferActive = true;
+                    kickerActive = true;
                     shooterActive = true;
                 })
                 .waitSeconds(FLOWER_INTAKE_DEPLOY_SEC)
@@ -278,15 +271,15 @@ public class BlueAuto extends LinearOpMode {
 
                 // =============================================================
                 // STEP 3: Drive to nearest remaining Blue Flower (Blue Wall Flower)
-                // with intake ALREADY lowered; store balls (NO kicker / transfer / shooter)
+                // with intake ALREADY lowered; intake + transfer stage balls in kicker area (NO kicker / shooter)
                 // =============================================================
                 .stopAndAdd(() -> {
                     currentStep = "3. Moving to Blue Wall Flower (store only)";
                     stationaryWait = false;
-                    feedAndKickActive = false;
+                    kickerActive = false;
                     shooterActive = false;
                     flowerIntakeLowered = true;
-                    intakeActive = true;
+                    intakeAndTransferActive = true;
                 })
                 .strafeToConstantHeading(FLOWER1_APPROACH_POS)
                 .strafeToConstantHeading(CLEAR_HIVE_RETURN_POS)
@@ -300,14 +293,14 @@ public class BlueAuto extends LinearOpMode {
                 .waitSeconds(FLOWER2_INTAKE_STORE_SEC)
 
                 // =============================================================
-                // STEP 4: Stop intake, back out, retract flower intake, and park
+                // STEP 4: Stop intake + transfer, back out, retract flower intake, and park
                 // in the Blue Loading Zone (scores both LEAVE + AUTO PARK)
                 // =============================================================
                 .stopAndAdd(() -> {
                     currentStep = "4. Backing off Flower 2";
                     stationaryWait = false;
-                    intakeActive = false;
-                    feedAndKickActive = false;
+                    intakeAndTransferActive = false;
+                    kickerActive = false;
                     shooterActive = false;
                 })
                 .strafeToConstantHeading(FLOWER2_BACKOUT_POS)
@@ -347,7 +340,8 @@ public class BlueAuto extends LinearOpMode {
         intakeMotor.setDirection(DcMotor.Direction.FORWARD);
         transferMotor.setDirection(DcMotor.Direction.FORWARD);
 
-        shooterMotor.setDirection(DcMotorSimple.Direction.REVERSE);
+        // Match FlywheelTest / BlueTeleop shooter motor configuration
+        shooterMotor.setDirection(DcMotorSimple.Direction.FORWARD);
         shooterMotor.setMode(DcMotor.RunMode.RUN_WITHOUT_ENCODER);
         shooterMotor.setZeroPowerBehavior(DcMotor.ZeroPowerBehavior.FLOAT);
         shooterMotor.setCurrentAlert(8.0, CurrentUnit.AMPS);
@@ -366,8 +360,6 @@ public class BlueAuto extends LinearOpMode {
         intakeServo1.setPosition(FLOWER_INTAKE_UP);
         intakeServo2.setPosition(FLOWER_INTAKE_UP);
         turret.setPosition(TURRET_CENTER_POS);
-
-        shooterPid = new PIDController(0.001, 0.0006, 0);
     }
 
     /**
@@ -414,43 +406,30 @@ public class BlueAuto extends LinearOpMode {
         turretAligned = remainingDeg <= TURRET_ALIGN_TOLERANCE_DEG;
     }
 
-    private double updateShooterFlywheel(double currentVelocity) {
-        double shooterPower = 0.0;
-        if (shooterActive) {
-            if (!wasShooterActive) {
-                shooterActiveTimer.reset();
-            }
-            double feedforward = SHOOTER_TARGET_VELOCITY * SHOOTER_KF;
-            double pidCorrection = shooterPid.calculate(currentVelocity, SHOOTER_TARGET_VELOCITY);
-            shooterPower = Range.clip(feedforward + pidCorrection, 0.0, SHOOTER_MAX_POWER);
-        } else {
-            shooterPid.reset();
+    private double updateShooterFlywheel() {
+        if (shooterActive && !wasShooterActive) {
+            shooterActiveTimer.reset();
         }
         wasShooterActive = shooterActive;
+        double shooterPower = shooterActive ? SHOOTER_POWER : 0.0;
         shooterMotor.setPower(shooterPower);
         return shooterPower;
     }
 
     /**
-     * Verifies the flywheel has reached launch speed before kicking balls.
-     * Includes a fallback timeout if encoder feedback is absent during dry-runs.
+     * Verifies the flywheel has finished spinning up to speed before kicking balls.
      */
-    private boolean isFlywheelReady(double currentVelocity) {
-        if (!shooterActive) {
-            return false;
-        }
-        if (currentVelocity >= SHOOTER_READY_MIN_VELOCITY) {
-            return true;
-        }
-        return shooterActiveTimer.seconds() >= SHOOTER_ENCODER_FALLBACK_SEC && Math.abs(currentVelocity) < 50.0;
+    private boolean isFlywheelReady() {
+        return shooterActive && shooterActiveTimer.seconds() >= SHOOTER_SPINUP_SEC;
     }
 
     private void applyMechanismOutputs(boolean flywheelReady) {
-        intakeMotor.setPower(intakeActive ? INTAKE_IN_POWER : 0.0);
+        // Intake and transfer run together to pull balls in and stage them in the kicker area
+        intakeMotor.setPower(intakeAndTransferActive ? INTAKE_IN_POWER : 0.0);
+        transferMotor.setPower(intakeAndTransferActive ? TRANSFER_FEED_POWER : 0.0);
 
-        // During shooting, transfer runs to keep balls staged; kicker fires only when turret is aimed & flywheel is ready
-        boolean readyToLaunch = feedAndKickActive && turretAligned && flywheelReady;
-        transferMotor.setPower(feedAndKickActive ? TRANSFER_FEED_POWER : 0.0);
+        // Kicker runs with the shooter to launch staged balls up into the flywheel (gated by aim & speed)
+        boolean readyToLaunch = shooterActive && kickerActive && turretAligned && flywheelReady;
         kicker.setPower(readyToLaunch ? KICKER_FEED_POWER : 0.0);
 
         double intakeServoPos = flowerIntakeLowered ? FLOWER_INTAKE_DOWN : FLOWER_INTAKE_UP;
@@ -460,8 +439,8 @@ public class BlueAuto extends LinearOpMode {
 
     private void stopAllHardware() {
         shooterActive = false;
-        intakeActive = false;
-        feedAndKickActive = false;
+        intakeAndTransferActive = false;
+        kickerActive = false;
 
         if (drive != null) {
             drive.leftFront.setPower(0.0);
