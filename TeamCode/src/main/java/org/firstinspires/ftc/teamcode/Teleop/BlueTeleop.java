@@ -37,6 +37,17 @@ public class BlueTeleop extends OpMode {
     private static final double SHOOTER_SPINUP_SEC = 0.8; // Wait for flywheel to reach speed before kicking
     private static final double TRIGGER_DEADZONE = 0.05;
 
+    // Drivetrain control settings (gamepad1)
+    private static final double STICK_DEADZONE = 0.05;
+    private static final double SNAP_TURN_TRIGGER_THRESHOLD = 0.5;
+    private static final double SNAP_TURN_RELEASE_THRESHOLD = 0.25;
+    private static final double SNAP_TURN_ANGLE_DEG = 90.0;
+    private static final double SNAP_TURN_TOLERANCE_DEG = 2.5;
+    private static final double SNAP_TURN_KP = 0.015;
+    private static final double SNAP_TURN_MIN_POWER = 0.15;
+    private static final double SNAP_TURN_MAX_POWER = 0.7;
+    private static final double SNAP_TURN_TIMEOUT_SEC = 2.0;
+
     private MecanumDrive drive;
     private NormalizedColorSensor colorSensor;
     private Limelight3A limelight;
@@ -51,6 +62,10 @@ public class BlueTeleop extends OpMode {
     public DcMotor kicker = null;
     private final ElapsedTime shooterSpinupTimer = new ElapsedTime();
     private boolean wasShooterActive = false;
+    private final ElapsedTime snapTurnTimer = new ElapsedTime();
+    private boolean isSnappingTurn = false;
+    private boolean rightStickTurnReady = true;
+    private double targetHeadingDeg = 0.0;
 
     public enum DetectedColor {
         RED,
@@ -109,16 +124,61 @@ public class BlueTeleop extends OpMode {
     public void start() {
         shooterSpinupTimer.reset();
         wasShooterActive = false;
+        drive.updatePoseEstimate();
+        targetHeadingDeg = Math.toDegrees(drive.localizer.getPose().heading.toDouble());
+        isSnappingTurn = false;
+        rightStickTurnReady = true;
+        snapTurnTimer.reset();
     }
 
     @Override
     public void loop() {
         drive.updatePoseEstimate();
+        double currentHeadingDeg = Math.toDegrees(drive.localizer.getPose().heading.toDouble());
+
+        // Gamepad 1 left stick: forward/back (Y) and strafe left/right (X)
+        double forward = Math.abs(gamepad1.left_stick_y) > STICK_DEADZONE ? -gamepad1.left_stick_y : 0.0;
+        double strafe = Math.abs(gamepad1.left_stick_x) > STICK_DEADZONE ? -gamepad1.left_stick_x : 0.0;
+
+        // Gamepad 1 right stick X: push left to rotate left 90 deg (+90), push right to rotate right 90 deg (-90)
+        double rightStickX = gamepad1.right_stick_x;
+        if (Math.abs(rightStickX) < SNAP_TURN_RELEASE_THRESHOLD) {
+            rightStickTurnReady = true;
+        } else if (rightStickTurnReady) {
+            if (rightStickX < -SNAP_TURN_TRIGGER_THRESHOLD) {
+                double baseHeading = isSnappingTurn ? targetHeadingDeg : currentHeadingDeg;
+                targetHeadingDeg = AngleUnit.normalizeDegrees(baseHeading + SNAP_TURN_ANGLE_DEG);
+                isSnappingTurn = true;
+                rightStickTurnReady = false;
+                snapTurnTimer.reset();
+            } else if (rightStickX > SNAP_TURN_TRIGGER_THRESHOLD) {
+                double baseHeading = isSnappingTurn ? targetHeadingDeg : currentHeadingDeg;
+                targetHeadingDeg = AngleUnit.normalizeDegrees(baseHeading - SNAP_TURN_ANGLE_DEG);
+                isSnappingTurn = true;
+                rightStickTurnReady = false;
+                snapTurnTimer.reset();
+            }
+        }
+
+        double turn = 0.0;
+        if (isSnappingTurn) {
+            double headingErrorDeg = AngleUnit.normalizeDegrees(targetHeadingDeg - currentHeadingDeg);
+            if (Math.abs(headingErrorDeg) <= SNAP_TURN_TOLERANCE_DEG
+                    || snapTurnTimer.seconds() >= SNAP_TURN_TIMEOUT_SEC) {
+                isSnappingTurn = false;
+            } else {
+                double turnMag = Range.clip(
+                        Math.abs(headingErrorDeg) * SNAP_TURN_KP,
+                        SNAP_TURN_MIN_POWER,
+                        SNAP_TURN_MAX_POWER
+                );
+                turn = Math.copySign(turnMag, headingErrorDeg);
+            }
+        }
 
         // Moving Robot Around
         drive.setDrivePowers(
-                new PoseVelocity2d(new Vector2d(
-                        -gamepad1.left_stick_y, -gamepad1.left_stick_x), -gamepad1.right_stick_x)
+                new PoseVelocity2d(new Vector2d(forward, strafe), turn)
         );
 
         // Limelight tracking (guarded against null/invalid frames)
@@ -198,6 +258,8 @@ public class BlueTeleop extends OpMode {
             turret.setPosition(turretPosition);
         }
 
+        telemetry.addData("Turning 90 deg", isSnappingTurn);
+        telemetry.addData("Target Heading (deg)", "%.1f", targetHeadingDeg);
         telemetry.addData("DetectedColor", color);
         telemetry.addData("Shooter Power", "%.2f", shooterPower);
         telemetry.addData("Shooter Velocity", "%.1f", currentVelocity);
@@ -210,6 +272,9 @@ public class BlueTeleop extends OpMode {
 
     @Override
     public void stop() {
+        if (drive != null) {
+            drive.setDrivePowers(new PoseVelocity2d(new Vector2d(0.0, 0.0), 0.0));
+        }
         if (shooterMotor != null) {
             shooterMotor.setPower(0.0);
         }
